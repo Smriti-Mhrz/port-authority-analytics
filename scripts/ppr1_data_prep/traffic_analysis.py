@@ -1,0 +1,170 @@
+import os
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")  # save charts as image files
+import matplotlib.pyplot as plt
+
+FILE = "All Recorded Traffic.txt"
+os.makedirs("output", exist_ok=True)
+
+CLASS_COLS = ["CLASS_1", "CLASS_2", "CLASS_3", "CLASS_4", "CLASS_5",
+              "CLASS_6", "CLASS_7", "CLASS_8", "CLASS_9", "CLASS_11"]  # there is no CLASS_10 in the file
+TEXT_COLS = ["LANEMODE", "FAC_B", "FAC_G", "FAC_G2", "DAY_NAME"]
+
+
+def title(text):
+    print("\n" + "=" * 60 + "\n" + text + "\n" + "=" * 60)
+
+
+# ---------------------------------------------------------------
+# STEP 1: LOAD THE DATA
+# ---------------------------------------------------------------
+title("STEP 1: LOAD")
+df = pd.read_csv(
+    FILE,
+    sep="\t",                 # the file is tab-separated
+    encoding="utf-8-sig",     # removes the hidden BOM character at the start
+    na_values=["NULL"],       # the file writes missing values as the word NULL
+    dtype={c: "category" for c in ["LANEMODE", "FAC_B", "FAC_G", "FAC_G2", "Day_Name"]},  # saves memory
+)
+df.columns = df.columns.str.strip().str.replace(" ", "_").str.upper()   # "CLASS 1" -> "CLASS_1"
+df["DATE"] = pd.to_datetime(df["DATE"])
+
+print("Rows:", len(df), "| Columns:", df.shape[1])
+print("Date range:", df["DATE"].min().date(), "to", df["DATE"].max().date())
+print("\nRows per year:\n", df.groupby("YR").size())
+print("\nData types:\n", df.dtypes)
+
+
+# ---------------------------------------------------------------
+# STEP 2: CHECK DATA QUALITY (we only look here, nothing is changed)
+# ---------------------------------------------------------------
+title("STEP 2: DATA QUALITY CHECKS")
+
+print("Missing values (only columns that have some):")
+missing = df.isnull().sum()
+print(missing[missing > 0])
+
+print("\nBlank text values:")
+for col in TEXT_COLS:
+    print(" ", col, (df[col].astype(str).str.strip() == "").sum())
+
+print("\nExact duplicate rows:", df.duplicated().sum())
+
+print("\nInconsistent data (all should be 0):")
+print("  MONTH does not match DATE:  ", (df["MONTH"] != df["DATE"].dt.month).sum())
+print("  YR does not match DATE:     ", (df["YR"] != df["DATE"].dt.year).sum())
+print("  DAY_NAME does not match DATE:", (df["DAY_NAME"].astype(str) != df["DATE"].dt.day_name()).sum())
+print("  FAC codes with >1 FAC_B name:", (df.groupby("FAC", observed=True)["FAC_B"].nunique() > 1).sum())
+
+print("\nFacility names (FAC, FAC_B, FAC_G, FAC_G2):")
+print(df[["FAC", "FAC_B", "FAC_G", "FAC_G2"]].drop_duplicates().sort_values("FAC").to_string(index=False))
+
+
+# ---------------------------------------------------------------
+# STEP 3: CLEAN THE DATA
+# ---------------------------------------------------------------
+title("STEP 3: CLEANING")
+
+# 3a. remove exact duplicate rows
+before = len(df)
+df = df.drop_duplicates().copy()
+print("Duplicate rows removed:", before - len(df))
+
+# 3b. blank CLASS values mean "0 vehicles of that class"
+df[CLASS_COLS] = df[CLASS_COLS].fillna(0)
+
+# 3c. check that assumption: the numbers should add up to TOTAL
+print("Rows where sum of CLASS columns != TOTAL:      ", (df[CLASS_COLS].sum(axis=1) != df["TOTAL"]).sum())
+print("Rows where CASH + EZPASS + VIOLATION != TOTAL: ", ((df["CASH"] + df["EZPASS"] + df["VIOLATION"]) != df["TOTAL"]).sum())
+print("Rows where AUTOS + SMALL_T + LARGE_T + BUSES != TOTAL:",
+      ((df["AUTOS"] + df["SMALL_T"] + df["LARGE_T"] + df["BUSES"]) != df["TOTAL"]).sum())
+
+# 3d. new helper columns we will need later
+df["HOUR"] = df["TIME"] // 100            # TIME is hhmm, e.g. 1800 -> 18
+df["WEEK"] = df["DATE"].dt.isocalendar().week
+
+# 3e. find outliers (unusually high TOTAL for that facility at that hour) - flag them, do NOT delete
+group = df.groupby(["FAC_B", "HOUR"], observed=True)["TOTAL"]
+q1 = group.transform(lambda s: s.quantile(0.25))
+q3 = group.transform(lambda s: s.quantile(0.75))
+df["TOTAL_OUTLIER"] = (df["TOTAL"] > q3 + 1.5 * (q3 - q1)).astype(int)
+print("Outliers flagged:", df["TOTAL_OUTLIER"].sum(), f"({df['TOTAL_OUTLIER'].mean():.2%}) - kept in the data")
+print("Rows after cleaning:", len(df))
+
+print(df.groupby("YR")["TOTAL"].sum())
+
+coverage = df.groupby("YR").apply(lambda g: g[["FAC_B", "LANE"]].drop_duplicates().shape[0])
+print(coverage)
+
+
+# ---------------------------------------------------------------
+# STEP 4: EDA (descriptive statistics, correlation, charts)
+# ---------------------------------------------------------------
+title("STEP 4: EDA")
+
+num_cols = ["TIME", "TOTAL"] + CLASS_COLS + ["CASH", "EZPASS", "VIOLATION", "AUTOS", "SMALL_T", "LARGE_T", "BUSES"]
+stats = df[num_cols].agg(["mean", "median", "var", "std", "min", "max"]).T
+stats["mode"] = [df[c].mode()[0] for c in num_cols]
+stats["range"] = stats["max"] - stats["min"]
+stats = stats.rename(columns={"var": "variance", "std": "std_dev"}).round(2)
+print(stats)
+stats.to_csv("output/descriptive_stats.csv")
+
+corr_cols = ["TOTAL", "CASH", "EZPASS", "VIOLATION", "AUTOS", "SMALL_T", "LARGE_T", "BUSES", "HOUR", "MONTH"]
+corr = df[corr_cols].corr().round(2)
+print("\nCorrelation matrix:\n", corr)
+corr.to_csv("output/correlation_matrix.csv")
+
+# charts
+
+plt.figure(figsize=(9, 7))
+plt.imshow(corr, cmap="coolwarm", vmin=-1, vmax=1)
+plt.xticks(range(len(corr_cols)), corr_cols, rotation=60, ha="right")
+plt.yticks(range(len(corr_cols)), corr_cols)
+plt.colorbar()
+plt.title("Correlation matrix")
+plt.tight_layout()
+plt.savefig("output/chart_correlation.png")
+plt.close() 
+
+
+plt.figure(figsize=(8, 5))
+plt.hist(df["TOTAL"].clip(upper=df["TOTAL"].quantile(0.99)), bins=50)
+plt.title("Vehicles per lane per time slot (TOTAL, capped at 99th percentile)")
+plt.savefig("output/chart_total_histogram.png")
+plt.close()
+
+day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+bar_charts = {
+    "chart_total_by_facility.png": df.groupby("FAC_B", observed=True)["TOTAL"].sum(),
+    "chart_total_by_weekday.png": df.groupby("DAY_NAME", observed=True)["TOTAL"].sum().reindex(day_order),
+    "chart_total_by_hour.png": df.groupby("HOUR")["TOTAL"].sum(),
+    "chart_violations_by_year.png": df.groupby("YR")["VIOLATION"].sum(),
+}
+for filename, data in bar_charts.items():
+    data.plot(kind="bar", figsize=(8, 5), title=filename.replace("chart_", "").replace(".png", "").replace("_", " "))
+    plt.tight_layout()
+    plt.savefig("output/" + filename)
+    plt.close()
+print("\nCharts saved in the output folder.")
+
+
+# ---------------------------------------------------------------
+# STEP 5: SAMPLING (1% samples)
+# ---------------------------------------------------------------
+title("STEP 5: SAMPLING")
+
+simple_sample = df.sample(frac=0.01, random_state=42)                       # simple random sample
+stratified_sample = df.groupby(["YR", "FAC_B"], observed=True, group_keys=False).sample(
+    frac=0.01, random_state=42)                                             # same % from every year+facility
+
+simple_sample.to_csv("output/sample_simple_random.csv", index=False)
+stratified_sample.to_csv("output/sample_stratified.csv", index=False)
+print("Simple random sample rows:", len(simple_sample))
+print("Stratified sample rows:   ", len(stratified_sample))
+print("Mean TOTAL -> full data:", round(df["TOTAL"].mean(), 2),
+      "| simple:", round(simple_sample["TOTAL"].mean(), 2),
+      "| stratified:", round(stratified_sample["TOTAL"].mean(), 2))
+
+

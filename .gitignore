@@ -1,0 +1,7 @@
+# Raw source file from the Port Authority, 668 MB. Too large for GitHub.
+All Recorded Traffic.txt
+*.zip
+!data/traffic_hourly_facility.csv.zip
+~$*
+.ipynb_checkpoints/
+__pycache__/
